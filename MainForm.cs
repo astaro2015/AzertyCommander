@@ -16,6 +16,7 @@ internal sealed class MainForm : Form
     private readonly OperationQueueManager _operationQueue = new();
     private ContextMenuStrip? _favoriteDirectoriesMenu;
     private OperationQueueForm? _operationQueueForm;
+    private OperationProgressForm? _operationProgressForm;
     private DirectoryCompareForm? _directoryCompareForm;
     private FilePanel _activePanel;
     private bool _centeringSplitter;
@@ -126,6 +127,13 @@ internal sealed class MainForm : Form
         }
     }
 
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        _leftPanel.RequestLocalRefresh();
+        _rightPanel.RequestLocalRefresh();
+    }
+
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
@@ -151,6 +159,7 @@ internal sealed class MainForm : Form
 
         SaveCurrentSettings();
         DisposeFtpSessions();
+        _operationProgressForm?.ClosePermanently();
         _operationQueue.Dispose();
         _operationQueueForm?.ClosePermanently();
         base.OnFormClosing(e);
@@ -491,6 +500,7 @@ internal sealed class MainForm : Form
 
     private void SetActivePanel(FilePanel panel)
     {
+        if (!ReferenceEquals(_activePanel, panel)) panel.RequestLocalRefresh();
         _activePanel = panel;
         _leftPanel.MarkActive(ReferenceEquals(panel, _leftPanel));
         _rightPanel.MarkActive(ReferenceEquals(panel, _rightPanel));
@@ -1176,7 +1186,7 @@ internal sealed class MainForm : Form
         if (entry.IsDirectory)
         {
             var targetDirectory = Path.Combine(localDirectory, entry.Name);
-            Directory.CreateDirectory(targetDirectory);
+            await Task.Run(() => PrivilegedFileOperations.CreateDirectory(targetDirectory), token);
             foreach (var child in await session.ListAsync(entry.FullPath, token))
             {
                 await DownloadFtpEntryAsync(session, CreateEntryFromFtp(child), targetDirectory, progress, token, total, completeItem, countAsItem: false);
@@ -1186,7 +1196,9 @@ internal sealed class MainForm : Form
         {
             var remoteProgress = new Progress<RemoteTransferProgress>(item =>
                 progress.Report(new OperationProgress(0, total, "Скачивание: " + item.Name, item.BytesTransferred, item.TotalBytes ?? 0)));
-            await session.DownloadFileAsync(entry.FullPath, Path.Combine(localDirectory, entry.Name), remoteProgress, token);
+            var destination = Path.Combine(localDirectory, entry.Name);
+            await Task.Run(() => PrivilegedFileOperations.WriteFileAsync(destination,
+                path => session.DownloadFileAsync(entry.FullPath, path, remoteProgress, token)), token);
         }
 
         if (countAsItem)
@@ -1325,11 +1337,11 @@ internal sealed class MainForm : Form
     {
         if (entry.IsDirectory)
         {
-            Directory.Delete(entry.FullPath, recursive: true);
+            PrivilegedFileOperations.DeleteDirectory(entry.FullPath, recursive: true);
         }
         else
         {
-            File.Delete(entry.FullPath);
+            PrivilegedFileOperations.DeleteFile(entry.FullPath);
         }
     }
 
@@ -1487,7 +1499,7 @@ internal sealed class MainForm : Form
         await Task.CompletedTask;
     }
 
-    private void CreateFolder()
+    private async void CreateFolder()
     {
         if (_activePanel.IsFtpMode)
         {
@@ -1501,13 +1513,16 @@ internal sealed class MainForm : Form
             return;
         }
 
+        var panel = _activePanel;
         try
         {
-            var path = Path.Combine(_activePanel.CurrentPath, name);
-            Directory.CreateDirectory(path);
-            _activePanel.RefreshList();
-            _activePanel.SelectPath(path);
+            var path = Path.GetFullPath(Path.Combine(panel.CurrentPath, name));
+            using var privileges = PrivilegedFileOperations.BeginOperation(CancellationToken.None);
+            await Task.Run(() => PrivilegedFileOperations.CreateDirectory(path));
+            panel.RefreshList();
+            panel.SelectPath(path);
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             MessageBox.Show(this, ex.Message, "Новая папка", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -1602,15 +1617,6 @@ internal sealed class MainForm : Form
             return;
         }
 
-        var unavailable = history.Entries.FirstOrDefault(entry =>
-            !(entry.IsDirectory ? Directory.Exists(entry.DestinationPath) : File.Exists(entry.DestinationPath)) ||
-            File.Exists(entry.SourcePath) || Directory.Exists(entry.SourcePath));
-        if (unavailable is not null)
-        {
-            MessageBox.Show(this, "Отмена невозможна: один из файлов уже перемещён, удалён или старое имя занято.\n\n" + unavailable.DestinationPath, "Групповое переименование", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
-
         if (MessageBox.Show(this, $"Вернуть прежние имена для {history.Entries.Count} элемент(ов)?", "Отмена переименования", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
         {
             return;
@@ -1646,7 +1652,7 @@ internal sealed class MainForm : Form
         RenameEntry(entry);
     }
 
-    private void RenameEntry(FileSystemEntry entry)
+    private async void RenameEntry(FileSystemEntry entry)
     {
         if (entry.IsParent)
         {
@@ -1659,21 +1665,23 @@ internal sealed class MainForm : Form
             return;
         }
 
+        var panel = _activePanel;
         try
         {
-            var destination = Path.Combine(Path.GetDirectoryName(entry.FullPath) ?? _activePanel.CurrentPath, name);
-            if (entry.IsDirectory)
+            var destination = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(entry.FullPath) ?? panel.CurrentPath, name));
+            using var privileges = PrivilegedFileOperations.BeginOperation(CancellationToken.None);
+            await Task.Run(() =>
             {
-                Directory.Move(entry.FullPath, destination);
-            }
-            else
-            {
-                File.Move(entry.FullPath, destination);
-            }
+                if (entry.IsDirectory)
+                    PrivilegedFileOperations.MoveDirectory(entry.FullPath, destination);
+                else
+                    PrivilegedFileOperations.MoveFile(entry.FullPath, destination);
+            });
 
-            _activePanel.RefreshList();
-            _activePanel.SelectPath(destination);
+            panel.RefreshList();
+            panel.SelectPath(destination);
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             MessageBox.Show(this, ex.Message, "Переименовать", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -2730,8 +2738,26 @@ internal sealed class MainForm : Form
         Action? safeCompleted = completed is null
             ? null
             : () => RunOnUiThread(completed);
-        _operationQueue.Enqueue(title, details, operation, safeCompleted);
-        ShowOperationQueue();
+        var item = _operationQueue.Enqueue(title, details, async (progress, token) =>
+        {
+            using var privileges = PrivilegedFileOperations.BeginOperation(token);
+            try { await operation(progress, token); }
+            finally
+            {
+                RunOnUiThread(() =>
+                {
+                    _leftPanel.RequestLocalRefresh();
+                    _rightPanel.RequestLocalRefresh();
+                });
+            }
+        }, safeCompleted);
+        if (_operationProgressForm is null || _operationProgressForm.IsDisposed)
+        {
+            _operationProgressForm = new OperationProgressForm(_operationQueue);
+            _operationProgressForm.FormClosed += (_, _) => _operationProgressForm = null;
+        }
+
+        _operationProgressForm.ShowFor(this, item);
     }
 
     private void ShowOperationQueue()

@@ -16,10 +16,19 @@ internal sealed class FilePanel : UserControl
     private readonly Label _statusLabel = new();
     private readonly BindingList<FileSystemEntry> _entries = new();
     private readonly HashSet<string> _markedPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Windows.Forms.Timer _slowRenameTimer = new();
+    private readonly System.Windows.Forms.Timer _localRefreshTimer = new() { Interval = 250 };
+    private FileSystemWatcher? _directoryWatcher;
+    private string _watchedPath = string.Empty;
+    private long _lastLocalChange;
+    private long _lastLocalRefresh;
+    private long _nextWatchCheck;
+    private int _watchFailed;
     private Point _dragStartPoint;
     private bool _canStartFileDrag;
     private long _lastRenameClickTick;
     private string? _lastRenameClickPath;
+    private FileSystemEntry? _pendingRenameEntry;
     private AppThemeSettings _theme = new();
     private Font _fileFont = new("Segoe UI", 9.75F, FontStyle.Regular, GraphicsUnit.Point);
     private Font _folderFont = new("Segoe UI", 9.75F, FontStyle.Regular, GraphicsUnit.Point);
@@ -50,6 +59,15 @@ internal sealed class FilePanel : UserControl
     public FilePanel()
     {
         InitializeUi();
+        _slowRenameTimer.Interval = SystemInformation.DoubleClickTime + 50;
+        _slowRenameTimer.Tick += (_, _) => CompleteSlowRenameClick();
+        _localRefreshTimer.Tick += (_, _) => RefreshLocalChanges();
+        Disposed += (_, _) =>
+        {
+            StopDirectoryWatch();
+            _localRefreshTimer.Dispose();
+            _slowRenameTimer.Dispose();
+        };
         ReloadDrives();
     }
 
@@ -136,6 +154,7 @@ internal sealed class FilePanel : UserControl
 
     public void LoadPath(string path, string? selectPathAfterLoad = null)
     {
+        ResetSlowRenameClick();
         if (string.IsNullOrWhiteSpace(path))
         {
             return;
@@ -180,7 +199,7 @@ internal sealed class FilePanel : UserControl
 
         CurrentPath = fullPath;
         _lastLocalPath = fullPath;
-        RefreshList();
+        RefreshLocalList(preserveState: false);
         if (!string.IsNullOrWhiteSpace(selectPathAfterLoad) && SelectPathCore(selectPathAfterLoad, focusList: false))
         {
             return;
@@ -191,6 +210,8 @@ internal sealed class FilePanel : UserControl
 
     public void LoadFtpEntries(string connectionName, string remotePath, IReadOnlyList<FtpRemoteEntry> remoteEntries, string? selectPathAfterLoad = null)
     {
+        StopDirectoryWatch();
+        ResetSlowRenameClick();
         ExitSearchMode();
         ExitArchiveMode();
         var normalizedPath = FtpClientSession.NormalizeRemotePath(remotePath);
@@ -258,6 +279,7 @@ internal sealed class FilePanel : UserControl
 
     private void LoadArchivePath(string archivePath, string internalPath, string? selectPathAfterLoad)
     {
+        ResetSlowRenameClick();
         if (_isFtpMode)
         {
             FtpDisconnectRequested?.Invoke(this, EventArgs.Empty);
@@ -292,6 +314,7 @@ internal sealed class FilePanel : UserControl
             return;
         }
 
+        StopDirectoryWatch();
         _isArchiveMode = true;
         _archivePath = fullArchivePath;
         _archiveInternalPath = NormalizeArchivePanelPath(internalPath);
@@ -326,6 +349,7 @@ internal sealed class FilePanel : UserControl
 
     public void LoadSearchResults(IReadOnlyList<FileSystemEntry> results, string caption)
     {
+        ResetSlowRenameClick();
         if (_isFtpMode)
         {
             FtpDisconnectRequested?.Invoke(this, EventArgs.Empty);
@@ -344,6 +368,7 @@ internal sealed class FilePanel : UserControl
             fallbackPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
         }
 
+        StopDirectoryWatch();
         _isSearchMode = true;
         _searchCaption = string.IsNullOrWhiteSpace(caption) ? "Результаты поиска" : caption.Trim();
         CurrentPath = fallbackPath;
@@ -460,7 +485,7 @@ internal sealed class FilePanel : UserControl
 
     public Dictionary<string, int> GetColumnWidths()
     {
-        FillColumnsToGridWidth(force: true);
+        FillColumnsToGridWidth(force: false);
         return _grid.Columns
             .Cast<DataGridViewColumn>()
             .Where(column => column.Visible)
@@ -475,12 +500,20 @@ internal sealed class FilePanel : UserControl
             return;
         }
 
-        foreach (DataGridViewColumn column in _grid.Columns)
+        _fillingColumnWidths = true;
+        try
         {
-            if (widths.TryGetValue(column.Name, out var width))
+            foreach (DataGridViewColumn column in _grid.Columns)
             {
-                column.Width = Math.Clamp(width, Math.Max(24, column.MinimumWidth), 1200);
+                if (widths.TryGetValue(column.Name, out var width))
+                {
+                    column.Width = Math.Clamp(width, Math.Max(24, column.MinimumWidth), 1200);
+                }
             }
+        }
+        finally
+        {
+            _fillingColumnWidths = false;
         }
 
         ScheduleFillColumnsToGridWidth(force: true);
@@ -502,17 +535,115 @@ internal sealed class FilePanel : UserControl
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(CurrentPath) || !Directory.Exists(CurrentPath))
+        RefreshLocalList(preserveState: true);
+    }
+
+    public void RequestLocalRefresh()
+    {
+        if (!_isFtpMode && !_isSearchMode && !_isArchiveMode && _watchedPath.Length > 0)
+            Interlocked.Exchange(ref _lastLocalChange, Environment.TickCount64);
+    }
+
+    private void StartDirectoryWatch()
+    {
+        if (!string.Equals(_watchedPath, CurrentPath, StringComparison.OrdinalIgnoreCase))
+        {
+            StopDirectoryWatch();
+            _watchedPath = CurrentPath;
+        }
+        if (_directoryWatcher is not null) return;
+
+        _nextWatchCheck = Environment.TickCount64 + 3000;
+        _localRefreshTimer.Start();
+        try
+        {
+            if (!Directory.Exists(CurrentPath)) return;
+            var watcher = new FileSystemWatcher(CurrentPath)
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
+                    NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.Attributes | NotifyFilters.Security
+            };
+            _directoryWatcher = watcher;
+            watcher.Changed += OnLocalChange;
+            watcher.Created += OnLocalChange;
+            watcher.Deleted += OnLocalChange;
+            watcher.Renamed += OnLocalChange;
+            watcher.Error += (sender, _) =>
+            {
+                if (ReferenceEquals(sender, Volatile.Read(ref _directoryWatcher)))
+                    Interlocked.Exchange(ref _watchFailed, 1);
+            };
+            watcher.EnableRaisingEvents = true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or Win32Exception)
+        {
+            Interlocked.Exchange(ref _directoryWatcher, null)?.Dispose();
+        }
+    }
+
+    private void StopDirectoryWatch()
+    {
+        _localRefreshTimer.Stop();
+        Interlocked.Exchange(ref _directoryWatcher, null)?.Dispose();
+        _watchedPath = string.Empty;
+        Interlocked.Exchange(ref _lastLocalChange, 0);
+        Interlocked.Exchange(ref _watchFailed, 0);
+    }
+
+    private void OnLocalChange(object sender, FileSystemEventArgs args)
+    {
+        if (ReferenceEquals(sender, Volatile.Read(ref _directoryWatcher)))
+            Interlocked.Exchange(ref _lastLocalChange, Environment.TickCount64);
+    }
+
+    private void RefreshLocalChanges()
+    {
+        if (_isFtpMode || _isSearchMode || _isArchiveMode || MouseButtons != MouseButtons.None || _grid.IsCurrentCellInEditMode)
+            return;
+
+        var now = Environment.TickCount64;
+        var dirtySince = Interlocked.Read(ref _lastLocalChange);
+        var watcherFailed = Interlocked.Exchange(ref _watchFailed, 0) != 0;
+        if (watcherFailed) Interlocked.Exchange(ref _directoryWatcher, null)?.Dispose();
+        var needsRefresh = watcherFailed || dirtySince != 0 &&
+            (now - dirtySince >= 200 || now - _lastLocalRefresh >= 1500);
+        if (now >= _nextWatchCheck)
+        {
+            _nextWatchCheck = now + 3000;
+            // A directory rename/removal or a lost share need not produce a child notification.
+            if (_directoryWatcher is not null && !Directory.Exists(CurrentPath))
+                Interlocked.Exchange(ref _directoryWatcher, null)?.Dispose();
+            needsRefresh |= _directoryWatcher is null;
+        }
+        if (needsRefresh) RefreshLocalList(preserveState: true);
+    }
+
+    private void RefreshLocalList(bool preserveState)
+    {
+        if (string.IsNullOrWhiteSpace(CurrentPath))
         {
             return;
         }
 
+        StartDirectoryWatch();
+        Interlocked.Exchange(ref _lastLocalChange, 0);
+        _lastLocalRefresh = Environment.TickCount64;
+        var focusedPath = preserveState ? FocusedEntry?.FullPath : null;
+        var oldIndex = _grid.CurrentRow?.Index ?? 0;
+        var topIndex = _grid.FirstDisplayedScrollingRowIndex;
+        var topPath = topIndex >= 0 && _grid.Rows[topIndex].DataBoundItem is FileSystemEntry topEntry ? topEntry.FullPath : null;
+        var selectedPaths = preserveState
+            ? _grid.SelectedRows.Cast<DataGridViewRow>().Select(row => (row.DataBoundItem as FileSystemEntry)?.FullPath)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : [];
         var loaded = new List<FileSystemEntry>();
         var errors = new List<string>();
 
         try
         {
             var info = new DirectoryInfo(CurrentPath);
+            if ((File.GetAttributes(CurrentPath) & FileAttributes.Directory) == 0)
+                throw new DirectoryNotFoundException(CurrentPath);
             if (info.Parent is not null)
             {
                 loaded.Add(new FileSystemEntry("[..]", info.Parent.FullName, true, true, null, DateTime.MinValue, FileAttributes.Directory));
@@ -520,13 +651,25 @@ internal sealed class FilePanel : UserControl
 
             foreach (var directory in SafeEnumerateDirectories(info, errors))
             {
-                loaded.Add(new FileSystemEntry(directory.Name, directory.FullName, true, false, null, directory.LastWriteTime, directory.Attributes));
+                try { loaded.Add(new FileSystemEntry(directory.Name, directory.FullName, true, false, null, directory.LastWriteTime, directory.Attributes)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { errors.Add(ex.Message); }
             }
 
             foreach (var file in SafeEnumerateFiles(info, errors))
             {
-                loaded.Add(new FileSystemEntry(file.Name, file.FullName, false, false, file.Length, file.LastWriteTime, file.Attributes));
+                try { loaded.Add(new FileSystemEntry(file.Name, file.FullName, false, false, file.Length, file.LastWriteTime, file.Attributes)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { errors.Add(ex.Message); }
             }
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or FileNotFoundException)
+        {
+            for (var parent = Directory.GetParent(CurrentPath); parent is not null; parent = parent.Parent)
+            {
+                if (!Directory.Exists(parent.FullName)) continue;
+                LoadPath(parent.FullName);
+                return;
+            }
+            errors.Add(ex.Message);
         }
         catch (Exception ex)
         {
@@ -534,6 +677,16 @@ internal sealed class FilePanel : UserControl
         }
 
         loaded = SortEntries(loaded);
+
+        if (preserveState && loaded.Count == _entries.Count && loaded.Zip(_entries).All(pair =>
+            pair.First.FullPath == pair.Second.FullPath && pair.First.IsDirectory == pair.Second.IsDirectory &&
+            pair.First.Modified == pair.Second.Modified && pair.First.Attributes == pair.Second.Attributes &&
+            (pair.First.IsDirectory || pair.First.Size == pair.Second.Size)))
+        {
+            UpdateSpaceLabel();
+            UpdateStatus(errors.Count == 0 ? null : "Часть элементов не прочитана: " + errors[0]);
+            return;
+        }
 
         _entries.RaiseListChangedEvents = false;
         _entries.Clear();
@@ -544,9 +697,29 @@ internal sealed class FilePanel : UserControl
         _entries.RaiseListChangedEvents = true;
         _entries.ResetBindings();
         _markedPaths.IntersectWith(loaded.Where(entry => !entry.IsParent).Select(entry => entry.FullPath));
+        if (preserveState && _grid.Rows.Count > 0)
+        {
+            var focusIndex = loaded.FindIndex(entry => string.Equals(entry.FullPath, focusedPath, StringComparison.OrdinalIgnoreCase));
+            if (focusIndex < 0 && selectedPaths.Count > 1)
+                focusIndex = loaded.FindIndex(entry => selectedPaths.Contains(entry.FullPath));
+            SelectRow(focusIndex >= 0 ? focusIndex : Math.Clamp(oldIndex, 0, _grid.Rows.Count - 1));
+            if (selectedPaths.Count > 1)
+            {
+                _grid.ClearSelection();
+                foreach (DataGridViewRow row in _grid.Rows)
+                    if (row.DataBoundItem is FileSystemEntry entry && selectedPaths.Contains(entry.FullPath))
+                        row.Selected = true;
+            }
+            var newTop = loaded.FindIndex(entry => string.Equals(entry.FullPath, topPath, StringComparison.OrdinalIgnoreCase));
+            if (newTop >= 0)
+            {
+                try { _grid.FirstDisplayedScrollingRowIndex = newTop; }
+                catch (InvalidOperationException) { }
+            }
+        }
         _grid.Invalidate();
 
-        _pathBox.Text = CurrentPath;
+        if (!preserveState || !_pathBox.Focused) _pathBox.Text = CurrentPath;
         UpdateDriveSelection();
         UpdateSpaceLabel();
         UpdateStatus(errors.Count == 0 ? null : "Часть элементов не прочитана: " + errors[0]);
@@ -995,7 +1168,7 @@ internal sealed class FilePanel : UserControl
         }
     }
 
-    private void FillColumnsToGridWidth(bool force)
+    private void FillColumnsToGridWidth(bool force, DataGridViewColumn? resizedColumn = null)
     {
         if (_fillingColumnWidths || _grid.Columns.Count == 0)
         {
@@ -1013,7 +1186,7 @@ internal sealed class FilePanel : UserControl
             .Where(column => column.Visible)
             .ToList();
         var scalableColumns = visibleColumns
-            .Where(column => column.Resizable != DataGridViewTriState.False && column.Name != IconColumnName)
+            .Where(column => column.Resizable != DataGridViewTriState.False && column.Name != IconColumnName && column != resizedColumn)
             .ToList();
         if (scalableColumns.Count == 0)
         {
@@ -1159,7 +1332,7 @@ internal sealed class FilePanel : UserControl
             ColumnCount = 2,
             Margin = Padding.Empty
         };
-        driveRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
+        driveRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 230));
         driveRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         _driveBox.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -1321,6 +1494,13 @@ internal sealed class FilePanel : UserControl
             Resizable = DataGridViewTriState.True
         });
         _grid.SizeChanged += (_, _) => ScheduleFillColumnsToGridWidth(force: false);
+        _grid.ColumnWidthChanged += (_, args) =>
+        {
+            if (!_fillingColumnWidths && args.Column.Name != IconColumnName)
+            {
+                FillColumnsToGridWidth(force: true, resizedColumn: args.Column);
+            }
+        };
         _grid.CellDoubleClick += (_, args) =>
         {
             ResetSlowRenameClick();
@@ -1383,6 +1563,10 @@ internal sealed class FilePanel : UserControl
         {
             ActivatePanel();
             _canStartFileDrag = false;
+            if (args.Clicks >= 2)
+            {
+                ResetSlowRenameClick();
+            }
             if (args.Button == MouseButtons.Left)
             {
                 _dragStartPoint = args.Location;
@@ -1609,8 +1793,9 @@ internal sealed class FilePanel : UserControl
             elapsed > doubleClickTimeout &&
             elapsed <= slowRenameTimeout)
         {
-            ResetSlowRenameClick();
-            RenameRequested?.Invoke(this, new FilePanelEntryEventArgs(entry));
+            _pendingRenameEntry = entry;
+            _slowRenameTimer.Stop();
+            _slowRenameTimer.Start();
             return;
         }
 
@@ -1679,8 +1864,21 @@ internal sealed class FilePanel : UserControl
 
     private void ResetSlowRenameClick()
     {
+        _slowRenameTimer.Stop();
+        _pendingRenameEntry = null;
         _lastRenameClickPath = null;
         _lastRenameClickTick = 0;
+    }
+
+    private void CompleteSlowRenameClick()
+    {
+        var entry = _pendingRenameEntry;
+        ResetSlowRenameClick();
+        if (entry is not null &&
+            string.Equals(FocusedEntry?.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))
+        {
+            RenameRequested?.Invoke(this, new FilePanelEntryEventArgs(entry));
+        }
     }
 
     private void HandleMouseNavigation(MouseEventArgs args)
@@ -1704,6 +1902,11 @@ internal sealed class FilePanel : UserControl
         {
             _driveBox.Items.Add(new DriveItem(drive));
         }
+
+        _driveBox.DropDownWidth = Math.Max(_driveBox.Width,
+            Math.Min(420, _driveBox.Items.Cast<DriveItem>()
+                .Select(item => TextRenderer.MeasureText(item.Text, _driveBox.Font).Width + 36)
+                .DefaultIfEmpty(_driveBox.Width).Max()));
 
         _loadingDrives = false;
     }
@@ -1770,7 +1973,7 @@ internal sealed class FilePanel : UserControl
                 return;
             }
 
-            _spaceLabel.Text = $"{drive.VolumeLabel}  {FormatKb(drive.AvailableFreeSpace)} Кб из {FormatKb(drive.TotalSize)} Кб свободно";
+            _spaceLabel.Text = $"{FormatKb(drive.AvailableFreeSpace)} Кб из {FormatKb(drive.TotalSize)} Кб свободно";
         }
         catch
         {
@@ -1964,7 +2167,9 @@ internal sealed class FilePanel : UserControl
         {
             try
             {
-                return drive.Name.TrimEnd(Path.DirectorySeparatorChar);
+                var letter = drive.Name.TrimEnd(Path.DirectorySeparatorChar);
+                var label = drive.IsReady ? drive.VolumeLabel.Trim() : string.Empty;
+                return label.Length == 0 ? letter : $"{letter}  {label}";
             }
             catch
             {

@@ -148,7 +148,21 @@ internal static class BatchRenameEngine
             entry.IsDirectory,
             "Готово",
             true)).ToList();
-        return Task.Run(() => Apply(plans, progress, token), token);
+        return Task.Run(() =>
+        {
+            foreach (var plan in plans)
+            {
+                token.ThrowIfCancellationRequested();
+                if (PrivilegedFileOperations.GetAttributesIfPresent(plan.SourcePath) is not { } attributes ||
+                    attributes.HasFlag(FileAttributes.Directory) != plan.IsDirectory ||
+                    !string.Equals(plan.SourcePath, plan.DestinationPath, StringComparison.OrdinalIgnoreCase) &&
+                    PrivilegedFileOperations.GetAttributesIfPresent(plan.DestinationPath) is not null)
+                {
+                    throw new IOException("Отмена невозможна: элемент перемещён, удалён или прежнее имя занято.\n\n" + plan.SourcePath);
+                }
+            }
+            Apply(plans, progress, token);
+        }, token);
     }
 
     private static BatchRenamePlan BuildPlan(FileSystemEntry entry, BatchRenameOptions options, int index)
@@ -243,10 +257,7 @@ internal static class BatchRenameEngine
 
             foreach (var item in staged.AsEnumerable().Reverse())
             {
-                if (File.Exists(item.TemporaryPath) || Directory.Exists(item.TemporaryPath))
-                {
-                    TryRollback(item.TemporaryPath, item.Plan.SourcePath, item.Plan.IsDirectory);
-                }
+                TryRollback(item.TemporaryPath, item.Plan.SourcePath, item.Plan.IsDirectory);
             }
 
             throw;
@@ -257,11 +268,11 @@ internal static class BatchRenameEngine
     {
         if (isDirectory)
         {
-            Directory.Move(source, destination);
+            PrivilegedFileOperations.MoveDirectory(source, destination);
         }
         else
         {
-            File.Move(source, destination);
+            PrivilegedFileOperations.MoveFile(source, destination);
         }
     }
 
@@ -269,10 +280,7 @@ internal static class BatchRenameEngine
     {
         try
         {
-            if (!File.Exists(destination) && !Directory.Exists(destination))
-            {
-                MovePath(source, destination, isDirectory);
-            }
+            PrivilegedFileOperations.RollbackMove(source, destination, isDirectory);
         }
         catch
         {

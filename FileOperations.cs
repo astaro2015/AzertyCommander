@@ -1,6 +1,5 @@
 using System.IO.Compression;
 using System.Text;
-using Microsoft.VisualBasic.FileIO;
 using SharpCompress.Archives;
 using SharpCompress.Readers;
 
@@ -158,32 +157,24 @@ internal static class FileOperations
     {
         return Task.Run(() =>
         {
-            if (File.Exists(zipPath))
-            {
-                File.Delete(zipPath);
-            }
-
-            Directory.CreateDirectory(Path.GetDirectoryName(zipPath) ?? ".");
-            using var zipStream = new FileStream(zipPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-            using var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, false, Encoding.UTF8);
             var zipFullPath = Path.GetFullPath(zipPath);
-            var state = new TransferProgressState(
-                progress,
-                Math.Max(1, CountEntries(entries)),
-                CountBytes(entries));
-
-            foreach (var entry in entries)
+            PrivilegedFileOperations.CreateDirectory(Path.GetDirectoryName(zipFullPath)!);
+            var items = Math.Max(1, CountEntries(entries));
+            var bytes = CountBytes(entries);
+            PrivilegedFileOperations.WriteFile(zipFullPath, output =>
             {
-                token.ThrowIfCancellationRequested();
-                if (entry.IsDirectory)
+                var state = new TransferProgressState(progress, items, bytes);
+                using var zipStream = new FileStream(output, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+                using var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, false, Encoding.UTF8);
+                foreach (var entry in entries)
                 {
-                    AddDirectoryToZip(archive, entry.FullPath, entry.Name, zipFullPath, state, token);
+                    token.ThrowIfCancellationRequested();
+                    if (entry.IsDirectory)
+                        AddDirectoryToZip(archive, entry.FullPath, entry.Name, zipFullPath, state, token);
+                    else
+                        AddFileToZip(archive, entry.FullPath, entry.Name, zipFullPath, state, token);
                 }
-                else
-                {
-                    AddFileToZip(archive, entry.FullPath, entry.Name, zipFullPath, state, token);
-                }
-            }
+            });
         }, token);
     }
 
@@ -302,7 +293,7 @@ internal static class FileOperations
                 var destinationRoot = zipPaths.Count == 1
                     ? targetDirectory
                     : Path.Combine(targetDirectory, Path.GetFileNameWithoutExtension(zipPath));
-                Directory.CreateDirectory(destinationRoot);
+                PrivilegedFileOperations.CreateDirectory(destinationRoot);
 
                 if (!IsZipFile(zipPath))
                 {
@@ -314,14 +305,17 @@ internal static class FileOperations
                         var destinationPath = GetSafeExtractPath(destinationRoot, key);
                         if (entry.IsDirectory)
                         {
-                            Directory.CreateDirectory(destinationPath);
+                            PrivilegedFileOperations.CreateDirectory(destinationPath);
                         }
                         else
                         {
-                            Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? destinationRoot);
-                            using var source = entry.OpenEntryStream();
-                            using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, TransferBufferSize, FileOptions.SequentialScan);
-                            source.CopyTo(destination);
+                            PrivilegedFileOperations.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? destinationRoot);
+                            PrivilegedFileOperations.WriteFile(destinationPath, output =>
+                            {
+                                using var source = entry.OpenEntryStream();
+                                using var destination = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None, TransferBufferSize, FileOptions.SequentialScan);
+                                source.CopyTo(destination);
+                            });
                         }
                         current++;
                         progress.Report(new OperationProgress(current, total, key));
@@ -338,12 +332,12 @@ internal static class FileOperations
                     if (entry.FullName.EndsWith("/", StringComparison.Ordinal) ||
                         entry.FullName.EndsWith("\\", StringComparison.Ordinal))
                     {
-                        Directory.CreateDirectory(destinationPath);
+                        PrivilegedFileOperations.CreateDirectory(destinationPath);
                     }
                     else
                     {
-                        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? destinationRoot);
-                        entry.ExtractToFile(destinationPath, true);
+                        PrivilegedFileOperations.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? destinationRoot);
+                        PrivilegedFileOperations.WriteFile(destinationPath, output => entry.ExtractToFile(output, true));
                     }
 
                     current++;
@@ -442,10 +436,7 @@ internal static class FileOperations
         }
 
         var loaded = new List<FileSystemEntry>();
-        if (currentPath.Length > 0)
-        {
-            loaded.Add(CreateZipFileSystemEntry("..", archivePath, ParentZipEntryPath(currentPath), isDirectory: true, isParent: true, null, DateTime.MinValue));
-        }
+        loaded.Add(CreateZipFileSystemEntry("..", archivePath, ParentZipEntryPath(currentPath), isDirectory: true, isParent: true, null, DateTime.MinValue));
 
         loaded.AddRange(items.Values
             .OrderByDescending(item => item.IsDirectory)
@@ -501,10 +492,7 @@ internal static class FileOperations
         }
 
         var loaded = new List<FileSystemEntry>();
-        if (currentPath.Length > 0)
-        {
-            loaded.Add(CreateZipFileSystemEntry("..", fullArchivePath, ParentArchiveEntryPath(currentPath), true, true, null, DateTime.MinValue));
-        }
+        loaded.Add(CreateZipFileSystemEntry("..", fullArchivePath, ParentArchiveEntryPath(currentPath), true, true, null, DateTime.MinValue));
 
         loaded.AddRange(items.Values
             .OrderByDescending(item => item.IsDirectory)
@@ -532,7 +520,7 @@ internal static class FileOperations
                 return;
             }
 
-            Directory.CreateDirectory(targetDirectory);
+            PrivilegedFileOperations.CreateDirectory(targetDirectory);
             var state = new TransferProgressState(
                 progress,
                 Math.Max(1, CountArchiveSelectionItems(archiveEntries)),
@@ -710,9 +698,9 @@ internal static class FileOperations
 
         if (File.Exists(destinationDirectory))
         {
-            File.Delete(destinationDirectory);
+            PrivilegedFileOperations.DeleteFile(destinationDirectory);
         }
-        Directory.CreateDirectory(destinationDirectory);
+        PrivilegedFileOperations.CreateDirectory(destinationDirectory);
         state.CompleteItem(sourceDirectory);
 
         foreach (var file in SafeFiles(sourceDirectory))
@@ -740,9 +728,9 @@ internal static class FileOperations
         destinationFile = resolved;
         if (Directory.Exists(destinationFile))
         {
-            Directory.Delete(destinationFile, recursive: true);
+            PrivilegedFileOperations.DeleteDirectory(destinationFile, recursive: true);
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(destinationFile) ?? ".");
+        PrivilegedFileOperations.CreateDirectory(Path.GetDirectoryName(destinationFile) ?? ".");
         CopyFileWithProgress(sourceFile, destinationFile, state, token);
         state.CompleteItem(sourceFile);
     }
@@ -759,7 +747,7 @@ internal static class FileOperations
         destinationDirectory = resolved;
         if (File.Exists(destinationDirectory))
         {
-            File.Delete(destinationDirectory);
+            PrivilegedFileOperations.DeleteFile(destinationDirectory);
         }
 
         try
@@ -768,18 +756,18 @@ internal static class FileOperations
             {
                 var bytes = CountDirectoryBytes(sourceDirectory);
                 var items = Math.Max(1, CountDirectoryEntries(sourceDirectory));
-                Directory.Move(sourceDirectory, destinationDirectory);
+                PrivilegedFileOperations.MoveDirectory(sourceDirectory, destinationDirectory);
                 state.AddCompletedBytes(bytes, sourceDirectory, force: true);
                 state.CompleteItems(items, sourceDirectory);
                 return;
             }
         }
-        catch
+        catch (IOException exception) when (!PrivilegedFileOperations.IsAccessDenied(exception))
         {
             // Cross-volume moves and existing targets fall back to copy + delete.
         }
 
-        Directory.CreateDirectory(destinationDirectory);
+        PrivilegedFileOperations.CreateDirectory(destinationDirectory);
         state.CompleteItem(sourceDirectory);
         foreach (var file in SafeFiles(sourceDirectory))
         {
@@ -791,9 +779,9 @@ internal static class FileOperations
             token.ThrowIfCancellationRequested();
             MoveDirectory(directory, Path.Combine(destinationDirectory, Path.GetFileName(directory)), state, token, conflictPlan);
         }
-        if (!Directory.EnumerateFileSystemEntries(sourceDirectory).Any())
+        if (PrivilegedFileOperations.GetEntries(sourceDirectory).Length == 0)
         {
-            Directory.Delete(sourceDirectory, recursive: false);
+            PrivilegedFileOperations.DeleteDirectory(sourceDirectory, recursive: false);
         }
     }
 
@@ -809,22 +797,22 @@ internal static class FileOperations
         destinationFile = resolved;
         if (Directory.Exists(destinationFile))
         {
-            Directory.Delete(destinationFile, recursive: true);
+            PrivilegedFileOperations.DeleteDirectory(destinationFile, recursive: true);
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(destinationFile) ?? ".");
+        PrivilegedFileOperations.CreateDirectory(Path.GetDirectoryName(destinationFile) ?? ".");
 
         try
         {
             var bytes = GetFileLength(sourceFile);
-            File.Move(sourceFile, destinationFile, true);
+            PrivilegedFileOperations.MoveFile(sourceFile, destinationFile, true);
             state.AddCompletedBytes(bytes, sourceFile, force: true);
             state.CompleteItem(sourceFile);
             return;
         }
-        catch
+        catch (IOException exception) when (!PrivilegedFileOperations.IsAccessDenied(exception))
         {
             CopyFileWithProgress(sourceFile, destinationFile, state, token);
-            File.Delete(sourceFile);
+            PrivilegedFileOperations.DeleteFile(sourceFile);
         }
 
         state.CompleteItem(sourceFile);
@@ -832,24 +820,26 @@ internal static class FileOperations
 
     private static void CopyFileWithProgress(string sourceFile, string destinationFile, TransferProgressState state, CancellationToken token)
     {
-        var buffer = new byte[TransferBufferSize];
-        state.Report(sourceFile, force: true);
-
-        using var source = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, TransferBufferSize, FileOptions.SequentialScan);
-        using var destination = new FileStream(destinationFile, FileMode.Create, FileAccess.Write, FileShare.None, TransferBufferSize, FileOptions.SequentialScan);
-
-        while (true)
+        long localBytes = 0;
+        PrivilegedFileOperations.CopyFile(() =>
         {
-            token.ThrowIfCancellationRequested();
-            var read = source.Read(buffer, 0, buffer.Length);
-            if (read == 0)
-            {
-                break;
-            }
+            var buffer = new byte[TransferBufferSize];
+            state.Report(sourceFile, force: true);
+            using var source = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, TransferBufferSize, FileOptions.SequentialScan);
+            using var destination = new FileStream(destinationFile, FileMode.Create, FileAccess.Write, FileShare.None, TransferBufferSize, FileOptions.SequentialScan);
 
-            destination.Write(buffer, 0, read);
-            state.AddCompletedBytes(read, sourceFile);
-        }
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var read = source.Read(buffer, 0, buffer.Length);
+                if (read == 0) break;
+                destination.Write(buffer, 0, read);
+                localBytes += read;
+                state.AddCompletedBytes(read, sourceFile);
+            }
+        }, sourceFile, destinationFile,
+            bytes => state.AddCompletedBytes(bytes, sourceFile),
+            () => state.RemoveCompletedBytes(localBytes));
 
         state.Report(sourceFile, force: true);
     }
@@ -1024,7 +1014,7 @@ internal static class FileOperations
             var destinationRoot = selection.IsDirectory ? Path.Combine(targetDirectory, selection.Name) : targetDirectory;
             if (selection.IsDirectory)
             {
-                Directory.CreateDirectory(destinationRoot);
+                PrivilegedFileOperations.CreateDirectory(destinationRoot);
                 state.CompleteItem(selection.Name);
             }
 
@@ -1037,25 +1027,12 @@ internal static class FileOperations
                 var destinationPath = GetSafeExtractPath(destinationRoot, relativePath);
                 if (entry.IsDirectory)
                 {
-                    Directory.CreateDirectory(destinationPath);
+                    PrivilegedFileOperations.CreateDirectory(destinationPath);
                     state.CompleteItem(relativePath);
                     continue;
                 }
 
-                Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? destinationRoot);
-                state.Report(key, force: true);
-                using var source = entry.OpenEntryStream();
-                using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, TransferBufferSize, FileOptions.SequentialScan);
-                var buffer = new byte[TransferBufferSize];
-                while (true)
-                {
-                    token.ThrowIfCancellationRequested();
-                    var read = source.Read(buffer, 0, buffer.Length);
-                    if (read == 0) break;
-                    destination.Write(buffer, 0, read);
-                    state.AddCompletedBytes(read, key);
-                }
-                state.CompleteItem(key);
+                ExtractStreamToPath(entry.OpenEntryStream, key, destinationPath, state, token);
             }
         }
     }
@@ -1063,7 +1040,7 @@ internal static class FileOperations
     private static void ExtractArchiveDirectory(ZipArchive archive, FileSystemEntry entry, string targetDirectory, TransferProgressState state, CancellationToken token)
     {
         var destinationRoot = Path.Combine(targetDirectory, entry.Name);
-        Directory.CreateDirectory(destinationRoot);
+        PrivilegedFileOperations.CreateDirectory(destinationRoot);
         state.CompleteItem(entry.Name);
 
         foreach (var zipEntry in MatchingZipEntries(archive, entry))
@@ -1078,7 +1055,7 @@ internal static class FileOperations
             var destinationPath = GetSafeExtractPath(destinationRoot, relativePath);
             if (IsZipDirectoryEntry(zipEntry))
             {
-                Directory.CreateDirectory(destinationPath);
+                PrivilegedFileOperations.CreateDirectory(destinationPath);
                 state.CompleteItem(relativePath);
             }
             else
@@ -1101,28 +1078,31 @@ internal static class FileOperations
     }
 
     private static void ExtractZipArchiveEntryToPath(ZipArchiveEntry entry, string destinationPath, TransferProgressState state, CancellationToken token)
+        => ExtractStreamToPath(entry.Open, entry.FullName, destinationPath, state, token);
+
+    private static void ExtractStreamToPath(Func<Stream> open, string entryName, string destinationPath, TransferProgressState state, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath) ?? ".");
-        state.Report(entry.FullName, force: true);
+        PrivilegedFileOperations.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        state.Report(entryName, force: true);
 
         var buffer = new byte[TransferBufferSize];
-        using var source = entry.Open();
-        using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, TransferBufferSize, FileOptions.SequentialScan);
-        while (true)
+        long localBytes = 0;
+        PrivilegedFileOperations.WriteFile(destinationPath, output =>
         {
-            token.ThrowIfCancellationRequested();
-            var read = source.Read(buffer, 0, buffer.Length);
-            if (read == 0)
+            using var source = open();
+            using var destination = new FileStream(output, FileMode.Create, FileAccess.Write, FileShare.None, TransferBufferSize, FileOptions.SequentialScan);
+            while (true)
             {
-                break;
+                token.ThrowIfCancellationRequested();
+                var read = source.Read(buffer, 0, buffer.Length);
+                if (read == 0) break;
+                destination.Write(buffer, 0, read);
+                localBytes += read;
+                state.AddCompletedBytes(read, entryName);
             }
-
-            destination.Write(buffer, 0, read);
-            state.AddCompletedBytes(read, entry.FullName);
-        }
-
-        state.CompleteItem(entry.FullName);
+        }, () => state.RemoveCompletedBytes(localBytes));
+        state.CompleteItem(entryName);
     }
 
     private static ZipArchiveEntry? FindZipEntry(ZipArchive archive, string entryPath)
@@ -1196,22 +1176,7 @@ internal static class FileOperations
         {
             token.ThrowIfCancellationRequested();
             progress.Report(new OperationProgress(0, 0, "В корзину: " + entry.FullPath));
-            if (entry.IsDirectory)
-            {
-                Microsoft.VisualBasic.FileIO.FileSystem.DeleteDirectory(
-                    entry.FullPath,
-                    UIOption.OnlyErrorDialogs,
-                    RecycleOption.SendToRecycleBin,
-                    UICancelOption.ThrowException);
-            }
-            else
-            {
-                Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
-                    entry.FullPath,
-                    UIOption.OnlyErrorDialogs,
-                    RecycleOption.SendToRecycleBin,
-                    UICancelOption.ThrowException);
-            }
+            PrivilegedFileOperations.Recycle(entry.FullPath, entry.IsDirectory);
 
             current++;
             progress.Report(new OperationProgress(current, total, entry.Name));
@@ -1221,30 +1186,18 @@ internal static class FileOperations
     private static int CountDeleteEntries(string path, bool isDirectory, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!isDirectory || File.Exists(path))
-        {
-            return File.Exists(path) ? 1 : 0;
-        }
-
-        if (!Directory.Exists(path))
-        {
-            return 0;
-        }
-
-        var attributes = File.GetAttributes(path);
-        if ((attributes & FileAttributes.ReparsePoint) != 0)
-        {
-            return 1;
-        }
+        var attributes = PrivilegedFileOperations.GetAttributesIfPresent(path);
+        if (attributes is null) return 0;
+        if (!isDirectory || (attributes.Value & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory) return 1;
 
         var count = 1;
-        foreach (var file in Directory.EnumerateFiles(path))
+        foreach (var file in PrivilegedFileOperations.GetFiles(path))
         {
             token.ThrowIfCancellationRequested();
             count++;
         }
 
-        foreach (var directory in Directory.EnumerateDirectories(path))
+        foreach (var directory in PrivilegedFileOperations.GetDirectories(path))
         {
             count += CountDeleteEntries(directory, isDirectory: true, token);
         }
@@ -1255,21 +1208,21 @@ internal static class FileOperations
     private static void DeleteDirectoryPermanently(string directory, ItemProgressState state, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!Directory.Exists(directory))
+        var attributes = PrivilegedFileOperations.GetAttributesIfPresent(directory);
+        if (attributes is null)
         {
             state.Complete(directory);
             return;
         }
 
-        var attributes = File.GetAttributes(directory);
-        if ((attributes & FileAttributes.ReparsePoint) == 0)
+        if ((attributes.Value & FileAttributes.ReparsePoint) == 0)
         {
-            foreach (var file in Directory.EnumerateFiles(directory))
+            foreach (var file in PrivilegedFileOperations.GetFiles(directory))
             {
                 DeleteFilePermanently(file, state, token);
             }
 
-            foreach (var childDirectory in Directory.EnumerateDirectories(directory))
+            foreach (var childDirectory in PrivilegedFileOperations.GetDirectories(directory))
             {
                 DeleteDirectoryPermanently(childDirectory, state, token);
             }
@@ -1277,18 +1230,15 @@ internal static class FileOperations
 
         token.ThrowIfCancellationRequested();
         TrySetNormalAttributes(directory);
-        Directory.Delete(directory, recursive: false);
+        PrivilegedFileOperations.DeleteDirectory(directory, recursive: false);
         state.Complete(directory);
     }
 
     private static void DeleteFilePermanently(string file, ItemProgressState state, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (File.Exists(file))
-        {
-            TrySetNormalAttributes(file);
-            File.Delete(file);
-        }
+        TrySetNormalAttributes(file);
+        PrivilegedFileOperations.DeleteFile(file);
 
         state.Complete(file);
     }
@@ -1376,9 +1326,9 @@ internal static class FileOperations
     {
         try
         {
-            return new FileInfo(file).Length;
+            return PrivilegedFileOperations.GetFileLength(file);
         }
-        catch
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return 0;
         }
@@ -1435,21 +1385,13 @@ internal static class FileOperations
     private static void EditZipSafely(string zipPath, Action<ZipArchive> edit)
     {
         var fullPath = Path.GetFullPath(zipPath);
-        var directory = Path.GetDirectoryName(fullPath) ?? ".";
-        var temporary = Path.Combine(directory, ".azerty-zip-" + Guid.NewGuid().ToString("N") + ".tmp");
-        File.Copy(fullPath, temporary, overwrite: true);
-        try
+        using var staging = new PrivilegedFileOperations.StagingFile(fullPath);
+        PrivilegedFileOperations.CopyFile(() => File.Copy(fullPath, staging.Path), fullPath, staging.Path, _ => { }, () => { });
+        using (var archive = OpenZipUpdate(staging.Path))
         {
-            using (var archive = OpenZipUpdate(temporary))
-            {
-                edit(archive);
-            }
-            File.Move(temporary, fullPath, overwrite: true);
+            edit(archive);
         }
-        finally
-        {
-            try { File.Delete(temporary); } catch { }
-        }
+        PrivilegedFileOperations.PublishFile(staging.Path, fullPath);
     }
 
     private static void DeleteZipPath(ZipArchive archive, string entryPath)
@@ -1559,9 +1501,9 @@ internal static class FileOperations
     {
         try
         {
-            return Directory.EnumerateFiles(directory).ToList();
+            return PrivilegedFileOperations.GetFiles(directory);
         }
-        catch
+        catch (DirectoryNotFoundException)
         {
             return Array.Empty<string>();
         }
@@ -1571,9 +1513,9 @@ internal static class FileOperations
     {
         try
         {
-            return Directory.EnumerateDirectories(directory).ToList();
+            return PrivilegedFileOperations.GetDirectories(directory);
         }
-        catch
+        catch (DirectoryNotFoundException)
         {
             return Array.Empty<string>();
         }
@@ -1729,6 +1671,11 @@ internal static class FileOperations
             }
 
             Report(message, force);
+        }
+
+        public void RemoveCompletedBytes(long bytes)
+        {
+            _bytesDone = Math.Max(0, _bytesDone - bytes);
         }
 
         public void CompleteItem(string message)

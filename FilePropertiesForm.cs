@@ -18,6 +18,7 @@ internal sealed class FilePropertiesForm : Form
     private readonly CheckBox _archiveBox = new();
     private readonly Button _hashButton = new();
     private readonly CancellationTokenSource _cancellation = new();
+    private bool _applyingChanges;
 
     public FilePropertiesForm(string path)
     {
@@ -183,37 +184,44 @@ internal sealed class FilePropertiesForm : Form
         }
     }
 
-    private void ApplyChanges(bool closeAfter)
+    private async void ApplyChanges(bool closeAfter)
     {
+        if (_applyingChanges) return;
+        _applyingChanges = true;
         try
         {
-            var attributes = File.GetAttributes(_path);
-            attributes = SetFlag(attributes, FileAttributes.ReadOnly, _readOnlyBox.Checked);
-            attributes = SetFlag(attributes, FileAttributes.Hidden, _hiddenBox.Checked);
-            attributes = SetFlag(attributes, FileAttributes.System, _systemBox.Checked);
-            attributes = SetFlag(attributes, FileAttributes.Archive, _archiveBox.Checked);
-            File.SetAttributes(_path, attributes);
-            if (_isDirectory)
+            var readOnly = _readOnlyBox.Checked;
+            var hidden = _hiddenBox.Checked;
+            var system = _systemBox.Checked;
+            var archive = _archiveBox.Checked;
+            var created = _createdPicker.Value;
+            var modified = _modifiedPicker.Value;
+            var token = _cancellation.Token;
+            await Task.Run(() =>
             {
-                Directory.SetCreationTime(_path, _createdPicker.Value);
-                Directory.SetLastWriteTime(_path, _modifiedPicker.Value);
-            }
-            else
-            {
-                File.SetCreationTime(_path, _createdPicker.Value);
-                File.SetLastWriteTime(_path, _modifiedPicker.Value);
-            }
+                using var privileges = PrivilegedFileOperations.BeginOperation(token);
+                var attributes = PrivilegedFileOperations.GetAttributes(_path);
+                attributes = SetFlag(attributes, FileAttributes.ReadOnly, readOnly);
+                attributes = SetFlag(attributes, FileAttributes.Hidden, hidden);
+                attributes = SetFlag(attributes, FileAttributes.System, system);
+                attributes = SetFlag(attributes, FileAttributes.Archive, archive);
+                PrivilegedFileOperations.SetTime(_path, created, creation: true, isDirectory: _isDirectory);
+                PrivilegedFileOperations.SetTime(_path, modified, isDirectory: _isDirectory);
+                PrivilegedFileOperations.SetAttributes(_path, attributes);
+            }, token);
 
-            if (closeAfter)
+            if (closeAfter && !IsDisposed)
             {
                 DialogResult = DialogResult.OK;
                 Close();
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!IsDisposed) MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+        finally { _applyingChanges = false; }
     }
 
     private string GetTypeText()

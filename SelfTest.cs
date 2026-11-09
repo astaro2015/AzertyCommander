@@ -1,6 +1,12 @@
 using System.IO.Compression;
+using System.Diagnostics;
 using System.Net;
+using System.Reflection;
 using System.Text;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 
 namespace AzertyCommander;
 
@@ -12,6 +18,7 @@ internal static class SelfTest
         try
         {
             Directory.CreateDirectory(root);
+            if (!CheckPrivilegedFileOperations(root)) return false;
             var left = Path.Combine(root, "left");
             var right = Path.Combine(root, "right");
             Directory.CreateDirectory(left);
@@ -286,7 +293,8 @@ internal static class SelfTest
 
             var archiveRootEntries = FileOperations.ListZipEntries(zipPath, string.Empty);
             var archiveFolderEntry = archiveRootEntries.FirstOrDefault(entry => entry.Name == "folder" && entry.IsDirectory);
-            if (archiveFolderEntry is null || archiveRootEntries.All(entry => entry.Name != "one.txt"))
+            if (archiveFolderEntry is null || archiveRootEntries.All(entry => entry.Name != "one.txt") ||
+                archiveRootEntries.FirstOrDefault() is not { IsParent: true })
             {
                 Console.Error.WriteLine("ZIP virtual list check failed.");
                 return false;
@@ -624,6 +632,32 @@ internal static class SelfTest
             host.Controls.Add(panel);
             host.Show();
             Application.DoEvents();
+            if (!CheckPanelAutoRefresh(panel, root)) return false;
+
+            using (var operationProgressForm = new OperationProgressForm(queueForForm))
+            {
+                var releaseOperation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var running = queueForForm.Enqueue("Проверка", "Тестовый файл", async (operationProgress, _) =>
+                {
+                    operationProgress.Report(new OperationProgress(1, 2, "Тестовый файл", 5, 10));
+                    await releaseOperation.Task;
+                });
+                operationProgressForm.ShowFor(host, running);
+                Application.DoEvents();
+                var labels = DescendantControls(operationProgressForm).OfType<Label>().ToList();
+                if (labels.All(label => !label.Text.Contains("50%", StringComparison.Ordinal)) ||
+                    !DescendantControls(operationProgressForm).OfType<ProgressBar>().Any() ||
+                    DescendantControls(operationProgressForm).OfType<DataGridView>().Any())
+                {
+                    Console.Error.WriteLine("Compact operation progress check failed.");
+                    return false;
+                }
+
+                releaseOperation.SetResult();
+                WaitWithMessagePump(queueForForm.WaitForIdleAsync());
+                operationProgressForm.ClosePermanently();
+            }
+
             panel.LoadPath(left);
             panel.FocusList();
             var favoritesButton = DescendantControls(panel).OfType<Button>().FirstOrDefault(button => button.Text == "*");
@@ -719,11 +753,21 @@ internal static class SelfTest
             }
 
             panel.LoadArchive(zipPath);
-            if (!panel.IsArchiveMode || panel.Entries.All(entry => entry.Name != "folder"))
+            if (!panel.IsArchiveMode || panel.Entries.All(entry => entry.Name != "folder") ||
+                panel.FocusedEntry is not { IsParent: true })
             {
                 Console.Error.WriteLine("ZIP panel mode check failed.");
                 return false;
             }
+
+            panel.OpenFocusedEntry();
+            if (panel.IsArchiveMode || panel.FocusedEntry?.FullPath != zipPath)
+            {
+                Console.Error.WriteLine("ZIP root parent navigation check failed.");
+                return false;
+            }
+
+            panel.LoadArchive(zipPath);
 
             if (!panel.SelectPath("folder"))
             {
@@ -755,6 +799,11 @@ internal static class SelfTest
             }
 
             panel.LoadPath(left);
+
+            if (!CheckSlowRenameClick(panel, Path.Combine(left, "one.txt")))
+            {
+                return false;
+            }
 
             panel.ApplyTheme(new AppThemeSettings
             {
@@ -802,6 +851,23 @@ internal static class SelfTest
             if (initialFillTarget > 0 && initialColumnsWidth < initialFillTarget - 6)
             {
                 Console.Error.WriteLine("Column fill initial width check failed.");
+                return false;
+            }
+
+            var narrowedNameWidth = nameColumn.Width - 60;
+            nameColumn.Width = narrowedNameWidth;
+            Application.DoEvents();
+            if (nameColumn.Width != narrowedNameWidth ||
+                Math.Abs(VisibleColumnWidthSum(panelGrid) - GridFillTargetWidth(panelGrid)) > 6)
+            {
+                Console.Error.WriteLine("Column fill after manual resize check failed.");
+                return false;
+            }
+
+            var savedWidths = panel.GetColumnWidths();
+            if (savedWidths[nameof(FileSystemEntry.DisplayName)] != narrowedNameWidth)
+            {
+                Console.Error.WriteLine("Manual column width persistence check failed.");
                 return false;
             }
 
@@ -877,6 +943,324 @@ internal static class SelfTest
                 // Temporary self-test cleanup is best effort.
             }
         }
+    }
+
+    private static bool CheckPrivilegedFileOperations(string root)
+    {
+        PrivilegedFileOperations.TestTransport(root);
+        var sourceRoot = Path.Combine(root, "denied-source");
+        var targetRoot = Path.Combine(root, "denied-target");
+        Directory.CreateDirectory(sourceRoot);
+        Directory.CreateDirectory(targetRoot);
+        var first = Path.Combine(sourceRoot, "first.txt");
+        var second = Path.Combine(sourceRoot, "second.txt");
+        File.WriteAllText(first, "first bytes");
+        File.WriteAllText(second, "second bytes");
+        var deniedPath = Path.Combine(targetRoot, "second.txt");
+        File.WriteAllText(deniedPath, "old");
+        var info = new FileInfo(deniedPath);
+        var originalAcl = info.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        void RestoreAcl()
+        {
+            var restored = new FileSecurity();
+            restored.SetSecurityDescriptorSddlForm(originalAcl, AccessControlSections.Access);
+            info.SetAccessControl(restored);
+        }
+        void Deny(FileSystemRights rights)
+        {
+            var denied = info.GetAccessControl();
+            denied.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, rights, AccessControlType.Deny));
+            info.SetAccessControl(denied);
+        }
+        Deny(FileSystemRights.WriteData);
+        var requests = new List<PrivilegedFileRequest>();
+        var progress = new RecordedProgress();
+        try
+        {
+            try
+            {
+                using var deniedStream = new FileStream(deniedPath, FileMode.Open, FileAccess.Write);
+                Console.Error.WriteLine("Access-denied test setup failed.");
+                return false;
+            }
+            catch (UnauthorizedAccessException) { }
+
+            using (PrivilegedFileOperations.BeginTestOperation((request, update) =>
+            {
+                requests.Add(request);
+                RestoreAcl();
+                return PrivilegedFileOperations.ExecuteRequest(request, update);
+            }))
+            {
+                FileOperations.CopyAsync([CreateEntry(first), CreateEntry(second)], targetRoot, progress, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            if (requests.Count != 1 || requests[0].Action != PrivilegedFileAction.CopyFile ||
+                requests[0].Source != second || requests[0].Destination != deniedPath ||
+                File.ReadAllText(deniedPath) != "second bytes" ||
+                File.ReadAllText(Path.Combine(targetRoot, "first.txt")) != "first bytes" ||
+                !progress.Items.Any(item => item.BytesTotal == 23 && item.BytesDone == 23))
+            {
+                Console.Error.WriteLine("Access-denied copy continuation check failed.");
+                return false;
+            }
+        }
+        finally { RestoreAcl(); }
+
+        var zipPath = Path.Combine(root, "protected-extract.zip");
+        FileOperations.CreateZipAsync([CreateEntry(second)], zipPath, progress, CancellationToken.None).GetAwaiter().GetResult();
+        Deny(FileSystemRights.WriteData);
+        requests.Clear();
+        try
+        {
+            using (PrivilegedFileOperations.BeginTestOperation((request, update) =>
+            {
+                requests.Add(request);
+                RestoreAcl();
+                return PrivilegedFileOperations.ExecuteRequest(request, update);
+            }))
+            {
+                FileOperations.ExtractZipAsync([zipPath], targetRoot, progress, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            if (requests.Count != 1 || requests[0].Action != PrivilegedFileAction.PublishFile ||
+                requests[0].Destination != deniedPath || File.Exists(requests[0].Source) ||
+                File.ReadAllText(deniedPath) != "second bytes")
+            {
+                Console.Error.WriteLine("Protected archive extraction did not retry the denied destination.");
+                return false;
+            }
+        }
+        finally { RestoreAcl(); }
+
+        Deny(FileSystemRights.WriteAttributes);
+        requests.Clear();
+        try
+        {
+            using var scope = PrivilegedFileOperations.BeginTestOperation((request, update) =>
+            {
+                requests.Add(request);
+                RestoreAcl();
+                return PrivilegedFileOperations.ExecuteRequest(request, update);
+            });
+            PrivilegedFileOperations.SetAttributes(deniedPath, FileAttributes.Hidden);
+            if (requests.Count != 1 || requests[0].Action != PrivilegedFileAction.SetAttributes ||
+                !File.GetAttributes(deniedPath).HasFlag(FileAttributes.Hidden)) return false;
+        }
+        finally { RestoreAcl(); }
+
+        if (!PrivilegedFileOperations.IsAccessDenied(new Win32Exception(740)) ||
+            !PrivilegedFileOperations.IsAccessDenied(new COMException("Access denied", unchecked((int)0x80070005))))
+        {
+            Console.Error.WriteLine("Windows elevation errors were not recognized.");
+            return false;
+        }
+
+        using (PrivilegedFileOperations.BeginTestOperation((request, update) => throw new InvalidOperationException("Unrelated errors must not request elevation.")))
+        {
+            try
+            {
+                PrivilegedFileOperations.Execute(() => throw new IOException("File is in use.", unchecked((int)0x80070020)), new(PrivilegedFileAction.DeleteFile, second));
+                return false;
+            }
+            catch (IOException exception) when ((exception.HResult & 0xFFFF) == 32) { }
+        }
+        using (PrivilegedFileOperations.BeginTestOperation((request, update) => throw new OperationCanceledException()))
+        {
+            try
+            {
+                PrivilegedFileOperations.Execute(() => throw new UnauthorizedAccessException(), new(PrivilegedFileAction.DeleteFile, second));
+                return false;
+            }
+            catch (OperationCanceledException) { }
+        }
+        if (!File.Exists(second)) return false;
+        return CheckProtectedRenameRollback(root);
+    }
+
+    private static bool CheckProtectedRenameRollback(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "protected-rename"));
+        var source = Path.Combine(folder.FullName, "original.txt");
+        var destination = Path.Combine(folder.FullName, "new.txt");
+        File.WriteAllText(source, "rename contents");
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User!;
+        var originalDirectoryAcl = folder.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        var originalFileAcl = new FileInfo(source).GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+        var directoryAcl = folder.GetAccessControl();
+        directoryAcl.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.DeleteSubdirectoriesAndFiles, AccessControlType.Deny));
+        folder.SetAccessControl(directoryAcl);
+
+        void DenyDelete(string path)
+        {
+            var file = new FileInfo(path);
+            var acl = file.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.Delete, AccessControlType.Deny));
+            file.SetAccessControl(acl);
+        }
+        void RestoreFile(string path)
+        {
+            var acl = new FileSecurity();
+            acl.SetSecurityDescriptorSddlForm(originalFileAcl, AccessControlSections.Access);
+            new FileInfo(path).SetAccessControl(acl);
+        }
+
+        try
+        {
+            DenyDelete(source);
+            var recycleRequested = false;
+            using (PrivilegedFileOperations.BeginTestOperation((request, _) =>
+            {
+                recycleRequested = request.Action == PrivilegedFileAction.RecycleFile && request.Source == source;
+                throw new OperationCanceledException();
+            }))
+            {
+                try { PrivilegedFileOperations.Recycle(source, isDirectory: false); }
+                catch (OperationCanceledException) { }
+            }
+            if (!recycleRequested || !File.Exists(source))
+            {
+                Console.Error.WriteLine("Recycle delete-access check failed.");
+                return false;
+            }
+
+            var moves = 0;
+            using var cancellation = new CancellationTokenSource();
+            using (PrivilegedFileOperations.BeginTestOperation((request, update) =>
+            {
+                RestoreFile(request.Source);
+                var response = PrivilegedFileOperations.ExecuteRequest(request, update);
+                if (++moves == 1)
+                {
+                    DenyDelete(request.Destination);
+                    cancellation.Cancel();
+                }
+                return response;
+            }, cancellation.Token))
+            {
+                var plan = new BatchRenamePlan(source, destination, "original.txt", "new.txt", false, "", true);
+                try
+                {
+                    BatchRenameEngine.ApplyAsync([plan], new RecordedProgress(), cancellation.Token).GetAwaiter().GetResult();
+                    return false;
+                }
+                catch (OperationCanceledException) { }
+            }
+            if (moves == 2 && File.ReadAllText(source) == "rename contents" && Directory.GetFiles(folder.FullName).Length == 1)
+                return true;
+            Console.Error.WriteLine("Protected batch rename did not roll back on cancellation.");
+            return false;
+        }
+        finally
+        {
+            var acl = new DirectorySecurity();
+            acl.SetSecurityDescriptorSddlForm(originalDirectoryAcl, AccessControlSections.Access);
+            folder.SetAccessControl(acl);
+            foreach (var file in Directory.GetFiles(folder.FullName)) RestoreFile(file);
+        }
+    }
+
+    private static bool CheckPanelAutoRefresh(FilePanel panel, string root)
+    {
+        var folder = Path.Combine(root, "watched");
+        Directory.CreateDirectory(folder);
+        var first = Path.Combine(folder, "a.txt");
+        var second = Path.Combine(folder, "b.txt");
+        var renamed = Path.Combine(folder, "renamed.txt");
+        File.WriteAllText(first, "x");
+        panel.LoadPath(folder, first);
+        panel.MarkByPattern("a.txt", mark: true);
+        File.WriteAllText(second, "new");
+        File.WriteAllText(first, "longer");
+        if (!WaitFor(() => panel.Entries.Any(entry => entry.FullPath == second) &&
+                panel.Entries.Any(entry => entry.FullPath == first && entry.Size == 6)) ||
+            panel.FocusedEntry?.FullPath != first || !panel.SelectedEntries.Any(entry => entry.FullPath == first))
+        {
+            Console.Error.WriteLine("External create/write or selection preservation check failed.");
+            return false;
+        }
+        File.Move(second, renamed);
+        File.Delete(first);
+        if (!WaitFor(() => panel.Entries.Count == 1 && panel.Entries[0].FullPath == renamed))
+        {
+            Console.Error.WriteLine("External rename/delete check failed.");
+            return false;
+        }
+        Directory.Delete(folder, recursive: true);
+        if (WaitFor(() => panel.CurrentPath == root && panel.Entries.All(entry => entry.FullPath != renamed))) return true;
+        Console.Error.WriteLine($"Deleted current directory recovery check failed: {panel.CurrentPath}, exists={Directory.Exists(folder)}.");
+        return false;
+
+        static bool WaitFor(Func<bool> condition)
+        {
+            var watch = Stopwatch.StartNew();
+            while (!condition() && watch.Elapsed < TimeSpan.FromSeconds(8))
+            {
+                Application.DoEvents();
+                Thread.Sleep(15);
+            }
+            return condition();
+        }
+    }
+
+    private static bool CheckSlowRenameClick(FilePanel panel, string path)
+    {
+        if (!panel.SelectPath(path)) return false;
+        var grid = DescendantControls(panel).OfType<DataGridView>().Single();
+        var row = grid.Rows.Cast<DataGridViewRow>().First(row =>
+            row.DataBoundItem is FileSystemEntry entry && entry.FullPath == path);
+        var click = typeof(FilePanel).GetMethod("HandleSlowRenameClick", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var reset = typeof(FilePanel).GetMethod("ResetSlowRenameClick", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var lastPath = typeof(FilePanel).GetField("_lastRenameClickPath", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var lastTick = typeof(FilePanel).GetField("_lastRenameClickTick", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var mouse = new MouseEventArgs(MouseButtons.Left, 1, 0, 0, 0);
+        var args = new DataGridViewCellMouseEventArgs(1, row.Index, 0, 0, mouse);
+        var renameCount = 0;
+        panel.RenameRequested += (_, _) => renameCount++;
+
+        void SecondClickAfter(int milliseconds)
+        {
+            lastPath.SetValue(panel, path);
+            lastTick.SetValue(panel, Environment.TickCount64 - milliseconds);
+            click.Invoke(panel, [args]);
+        }
+
+        void PumpPastDoubleClick()
+        {
+            var watch = Stopwatch.StartNew();
+            while (watch.ElapsedMilliseconds < SystemInformation.DoubleClickTime + 150)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+            Application.DoEvents();
+        }
+
+        SecondClickAfter(SystemInformation.DoubleClickTime + 100);
+        reset.Invoke(panel, null);
+        PumpPastDoubleClick();
+        if (renameCount != 0)
+        {
+            Console.Error.WriteLine("Double-click canceled rename check failed.");
+            return false;
+        }
+
+        SecondClickAfter(SystemInformation.DoubleClickTime + 100);
+        PumpPastDoubleClick();
+        if (renameCount != 1)
+        {
+            Console.Error.WriteLine("Slow rename click check failed.");
+            return false;
+        }
+
+        SecondClickAfter(6000);
+        PumpPastDoubleClick();
+        if (renameCount != 1)
+        {
+            Console.Error.WriteLine("Rename click timeout check failed.");
+            return false;
+        }
+
+        return true;
     }
 
     private static void CreateSingleEntryZip(string zipPath, string entryName, Encoding entryNameEncoding)

@@ -316,10 +316,9 @@ internal static class DirectoryComparisonService
         var sourceRoot = request.Direction == DirectorySyncDirection.LeftToRight ? request.LeftRoot : request.RightRoot;
         var targetRoot = request.Direction == DirectorySyncDirection.LeftToRight ? request.RightRoot : request.LeftRoot;
         var sourceItems = request.Items
-            .Select(item => item with { IsDirectory = Directory.Exists(SafeCombine(sourceRoot, item.RelativePath)) })
-            .Where(item => item.IsDirectory
-                ? Directory.Exists(SafeCombine(sourceRoot, item.RelativePath))
-                : File.Exists(SafeCombine(sourceRoot, item.RelativePath)))
+            .Select(item => (Item: item, Attributes: PrivilegedFileOperations.GetAttributesIfPresent(SafeCombine(sourceRoot, item.RelativePath))))
+            .Where(item => item.Attributes.HasValue)
+            .Select(item => item.Item with { IsDirectory = (item.Attributes!.Value & FileAttributes.Directory) != 0 })
             .ToList();
         var normalizedItems = RemoveNestedDuplicates(sourceItems);
         var copyPlan = BuildCopyPlan(sourceRoot, normalizedItems, token);
@@ -334,9 +333,9 @@ internal static class DirectoryComparisonService
             var targetDirectory = SafeCombine(targetRoot, relativePath);
             if (File.Exists(targetDirectory))
             {
-                File.Delete(targetDirectory);
+                PrivilegedFileOperations.DeleteFile(targetDirectory);
             }
-            Directory.CreateDirectory(targetDirectory);
+            PrivilegedFileOperations.CreateDirectory(targetDirectory);
             completedItems++;
             progress.Report(new OperationProgress(completedItems, totalItems, relativePath, completedBytes, totalBytes));
         }
@@ -346,15 +345,22 @@ internal static class DirectoryComparisonService
         {
             token.ThrowIfCancellationRequested();
             var destination = SafeCombine(targetRoot, file.RelativePath);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination) ?? targetRoot);
+            PrivilegedFileOperations.CreateDirectory(Path.GetDirectoryName(destination) ?? targetRoot);
             if (Directory.Exists(destination))
             {
-                Directory.Delete(destination, recursive: true);
+                PrivilegedFileOperations.DeleteDirectory(destination, recursive: true);
             }
 
-            using (var source = new FileStream(file.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.SequentialScan))
-            using (var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, FileOptions.SequentialScan))
+            var bytesBeforeFile = completedBytes;
+            void ReportBytes(long bytes)
             {
+                completedBytes += bytes;
+                progress.Report(new OperationProgress(completedItems, totalItems, file.RelativePath, completedBytes, totalBytes));
+            }
+            PrivilegedFileOperations.CopyFile(() =>
+            {
+                using var source = new FileStream(file.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.SequentialScan);
+                using var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, FileOptions.SequentialScan);
                 while (true)
                 {
                     token.ThrowIfCancellationRequested();
@@ -365,12 +371,11 @@ internal static class DirectoryComparisonService
                     }
 
                     target.Write(buffer, 0, read);
-                    completedBytes += read;
-                    progress.Report(new OperationProgress(completedItems, totalItems, file.RelativePath, completedBytes, totalBytes));
+                    ReportBytes(read);
                 }
-            }
+            }, file.SourcePath, destination, ReportBytes, () => completedBytes = bytesBeforeFile);
 
-            File.SetLastWriteTime(destination, File.GetLastWriteTime(file.SourcePath));
+            PrivilegedFileOperations.SetTime(destination, File.GetLastWriteTime(file.SourcePath));
             completedItems++;
             progress.Report(new OperationProgress(completedItems, totalItems, file.RelativePath, completedBytes, totalBytes));
         }
@@ -387,14 +392,18 @@ internal static class DirectoryComparisonService
             {
                 token.ThrowIfCancellationRequested();
                 var path = SafeCombine(targetRoot, item.RelativePath);
-                if (File.Exists(path)) File.Delete(path);
+                if (PrivilegedFileOperations.GetAttributesIfPresent(path) is { } attributes &&
+                    (attributes & FileAttributes.Directory) == 0)
+                    PrivilegedFileOperations.DeleteFile(path);
                 progress.Report(new OperationProgress(totalItems, totalItems, "Удалено лишнее: " + item.RelativePath, completedBytes, totalBytes));
             }
             foreach (var item in toDelete.Where(item => item.IsDirectory))
             {
                 token.ThrowIfCancellationRequested();
                 var path = SafeCombine(targetRoot, item.RelativePath);
-                if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+                if (PrivilegedFileOperations.GetAttributesIfPresent(path) is { } attributes &&
+                    (attributes & FileAttributes.Directory) != 0)
+                    PrivilegedFileOperations.DeleteDirectory(path, recursive: true);
                 progress.Report(new OperationProgress(totalItems, totalItems, "Удалена лишняя папка: " + item.RelativePath, completedBytes, totalBytes));
             }
         }
@@ -432,7 +441,7 @@ internal static class DirectoryComparisonService
             var source = SafeCombine(sourceRoot, item.RelativePath);
             if (item.IsDirectory)
             {
-                if (!Directory.Exists(source))
+                if (PrivilegedFileOperations.GetAttributesIfPresent(source) is null)
                 {
                     continue;
                 }
@@ -444,10 +453,10 @@ internal static class DirectoryComparisonService
                     token.ThrowIfCancellationRequested();
                     var directory = pending.Pop();
                     directories.Add(Path.GetRelativePath(sourceRoot, directory));
-                    foreach (var child in Directory.EnumerateFileSystemEntries(directory))
+                    foreach (var child in PrivilegedFileOperations.GetEntries(directory))
                     {
                         token.ThrowIfCancellationRequested();
-                        var attributes = File.GetAttributes(child);
+                        var attributes = PrivilegedFileOperations.GetAttributes(child);
                         if ((attributes & FileAttributes.Directory) != 0)
                         {
                             directories.Add(Path.GetRelativePath(sourceRoot, child));
@@ -459,14 +468,14 @@ internal static class DirectoryComparisonService
                         else
                         {
                             var relativePath = Path.GetRelativePath(sourceRoot, child);
-                            files[relativePath] = new CopyFile(child, relativePath, new FileInfo(child).Length);
+                            files[relativePath] = new CopyFile(child, relativePath, PrivilegedFileOperations.GetFileLength(child));
                         }
                     }
                 }
             }
-            else if (File.Exists(source))
+            else if (PrivilegedFileOperations.GetAttributesIfPresent(source) is not null)
             {
-                files[item.RelativePath] = new CopyFile(source, item.RelativePath, new FileInfo(source).Length);
+                files[item.RelativePath] = new CopyFile(source, item.RelativePath, PrivilegedFileOperations.GetFileLength(source));
             }
         }
 
