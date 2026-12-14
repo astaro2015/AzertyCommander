@@ -1,158 +1,259 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Media;
 using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
 
 namespace AzertyCommander;
 
 internal sealed class TextViewerForm : Form
 {
-    private readonly TextBox _textBox = new();
-    private readonly StatusStrip _statusStrip = new();
-    private readonly ToolStripStatusLabel _statusLabel = new();
+	private const int PreviewLimit = 1048576;
 
-    public TextViewerForm(string path)
-    {
-        Text = "Просмотр - " + Path.GetFileName(path);
-        StartPosition = FormStartPosition.CenterParent;
-        Width = 920;
-        Height = 680;
-        Font = new Font("Segoe UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+	private const int HexLimit = 4096;
 
-        _textBox.Dock = DockStyle.Fill;
-        _textBox.Multiline = true;
-        _textBox.ReadOnly = true;
-        _textBox.ScrollBars = ScrollBars.Both;
-        _textBox.WordWrap = false;
-        _textBox.Font = new Font("Consolas", 10F, FontStyle.Regular, GraphicsUnit.Point);
+	private readonly RichTextBox _text = new RichTextBox
+	{
+		Dock = DockStyle.Fill,
+		ReadOnly = true,
+		WordWrap = false,
+		DetectUrls = false,
+		Font = new Font("Consolas", 11f)
+	};
 
-        _statusStrip.Items.Add(_statusLabel);
+	private readonly ToolStripTextBox _query = new ToolStripTextBox
+	{
+		AutoSize = false,
+		Width = 200
+	};
 
-        Controls.Add(_textBox);
-        Controls.Add(_statusStrip);
+	private readonly ToolStripStatusLabel _status = new ToolStripStatusLabel();
 
-        LoadText(path);
-    }
+	private readonly ToolStripComboBox _encoding = new ToolStripComboBox
+	{
+		DropDownStyle = ComboBoxStyle.DropDownList
+	};
 
-    private void LoadText(string path)
-    {
-        try
-        {
-            var bytes = File.ReadAllBytes(path);
-            if (LooksBinary(bytes))
-            {
-                _textBox.Text = "Файл похож на бинарный. В этой версии F3 показывает только текст.";
-                _statusLabel.Text = path;
-                return;
-            }
+	private byte[] _bytes = Array.Empty<byte>();
 
-            var encoding = DetectEncoding(bytes);
-            _textBox.Text = encoding.GetString(SkipBom(bytes, encoding));
-            _statusLabel.Text = $"{path}   {bytes.Length:N0} байт   {encoding.EncodingName}";
-        }
-        catch (Exception ex)
-        {
-            _textBox.Text = ex.Message;
-            _statusLabel.Text = path;
-        }
-    }
+	private long _fileSize;
 
-    private static bool LooksBinary(byte[] bytes)
-    {
-        var sample = Math.Min(bytes.Length, 4096);
-        for (var index = 0; index < sample; index++)
-        {
-            if (bytes[index] == 0)
-            {
-                return true;
-            }
-        }
+	public TextViewerForm(string path)
+	{
+		TextViewerForm textViewerForm = this;
+		Text = "Просмотр — " + Path.GetFileName(path);
+		base.StartPosition = FormStartPosition.CenterParent;
+		base.Size = new Size(960, 700);
+		base.KeyPreview = true;
+		ToolStrip toolbar = new ToolStrip
+		{
+			GripStyle = ToolStripGripStyle.Hidden,
+			Enabled = false
+		};
+		_encoding.Items.AddRange(new object[8] { "Авто", "UTF-8", "Windows-1251", "CP866", "KOI8-R", "UTF-16 LE", "UTF-16 BE", "Hex" });
+		_encoding.SelectedIndex = 0;
+		_encoding.SelectedIndexChanged += delegate
+		{
+			textViewerForm.RenderPreview();
+		};
+		ToolStripButton wrap = new ToolStripButton("Перенос строк")
+		{
+			CheckOnClick = true
+		};
+		wrap.CheckedChanged += delegate
+		{
+			textViewerForm._text.WordWrap = wrap.Checked;
+		};
+		ToolStripButton toolStripButton = new ToolStripButton("Найти далее");
+		toolStripButton.Click += delegate
+		{
+			textViewerForm.FindNext();
+		};
+		_query.KeyDown += delegate(object? _, KeyEventArgs e)
+		{
+			if (e.KeyCode == Keys.Return)
+			{
+				e.SuppressKeyPress = true;
+				textViewerForm.FindNext();
+			}
+		};
+		toolbar.Items.AddRange(new ToolStripItem[6]
+		{
+			_encoding,
+			wrap,
+			new ToolStripSeparator(),
+			new ToolStripLabel("Поиск"),
+			_query,
+			toolStripButton
+		});
+		StatusStrip value = new StatusStrip
+		{
+			Items = { (ToolStripItem)_status }
+		};
+		base.Controls.Add(_text);
+		base.Controls.Add(toolbar);
+		base.Controls.Add(value);
+		base.Shown += async delegate
+		{
+			textViewerForm._status.Text = "Чтение файла…";
+			try
+			{
+				(byte[], long) tuple = await Task.Run(() => ReadPreview(path));
+				if (!textViewerForm.IsDisposed)
+				{
+					(byte[], long) tuple2 = tuple;
+					textViewerForm._bytes = tuple2.Item1;
+					textViewerForm._fileSize = tuple2.Item2;
+					textViewerForm.RenderPreview();
+					toolbar.Enabled = true;
+				}
+			}
+			catch (Exception ex) when (((ex is IOException || ex is UnauthorizedAccessException) ? 1 : 0) != 0)
+			{
+				if (!textViewerForm.IsDisposed)
+				{
+					textViewerForm._status.Text = "Не удалось прочитать файл. " + ex.Message;
+				}
+			}
+		};
+	}
 
-        return false;
-    }
+	protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+	{
+		switch (keyData)
+		{
+		case Keys.Escape:
+			Close();
+			return true;
+		case Keys.F | Keys.Control:
+			_query.Focus();
+			_query.SelectAll();
+			return true;
+		case Keys.F3:
+			FindNext();
+			return true;
+		default:
+			return base.ProcessCmdKey(ref msg, keyData);
+		}
+	}
 
-    private static Encoding DetectEncoding(byte[] bytes)
-    {
-        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-        {
-            return new UTF8Encoding(true);
-        }
+	private static (byte[], long) ReadPreview(string path)
+	{
+		using FileStream fileStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+		long length = fileStream.Length;
+		byte[] array = new byte[(int)Math.Min(length, 1048576L)];
+		int num = fileStream.ReadAtLeast(array, array.Length, throwOnEndOfStream: false);
+		return ((num == array.Length) ? array : array[..num], length);
+	}
 
-        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-        {
-            return Encoding.Unicode;
-        }
+	private void RenderPreview()
+	{
+		Encoding encoding = DetectBom(_bytes);
+		Encoding encoding2 = _encoding.SelectedIndex switch
+		{
+			0 => encoding ?? DetectTextEncoding(),
+			1 => Encoding.UTF8,
+			2 => Encoding.GetEncoding(1251),
+			3 => Encoding.GetEncoding(866),
+			4 => Encoding.GetEncoding(20866),
+			5 => Encoding.Unicode,
+			6 => Encoding.BigEndianUnicode,
+			_ => null,
+		};
+		if (encoding2 == null)
+		{
+			int num = Math.Min(_bytes.Length, 4096);
+			StringBuilder stringBuilder = new StringBuilder();
+			for (int i = 0; i < num; i += 16)
+			{
+				stringBuilder.Append(i.ToString("X8")).Append("  ");
+				for (int j = i; j < Math.Min(i + 16, num); j++)
+				{
+					stringBuilder.Append(_bytes[j].ToString("X2")).Append(' ');
+				}
+				stringBuilder.AppendLine();
+			}
+			_text.Text = stringBuilder.ToString();
+			UpdateStatus("Hex", num);
+		}
+		else
+		{
+			int num2 = ((encoding?.CodePage == encoding2.CodePage) ? encoding.GetPreamble().Length : 0);
+			char[] array = new char[encoding2.GetMaxCharCount(_bytes.Length - num2)];
+			int chars = encoding2.GetDecoder().GetChars(_bytes.AsSpan(num2), array, _bytes.Length >= _fileSize);
+			_text.Text = new string(array, 0, chars);
+			UpdateStatus(encoding2.EncodingName, _bytes.Length);
+		}
+	}
 
-        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-        {
-            return Encoding.BigEndianUnicode;
-        }
+	private Encoding? DetectTextEncoding()
+	{
+		if (_bytes.AsSpan(0, Math.Min(_bytes.Length, 4096)).Contains<byte>(0))
+		{
+			return null;
+		}
+		UTF8Encoding uTF8Encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+		try
+		{
+			uTF8Encoding.GetDecoder().GetCharCount(_bytes, 0, _bytes.Length, _bytes.Length >= _fileSize);
+			return uTF8Encoding;
+		}
+		catch (DecoderFallbackException)
+		{
+			return Encoding.GetEncoding(1251);
+		}
+	}
 
-        return IsUtf8(bytes) ? new UTF8Encoding(false) : Encoding.GetEncoding(1251);
-    }
+	private static Encoding? DetectBom(ReadOnlySpan<byte> bytes)
+	{
+		if (bytes.StartsWith(Encoding.UTF32.GetPreamble()))
+		{
+			return Encoding.UTF32;
+		}
+		UTF32Encoding uTF32Encoding = new UTF32Encoding(bigEndian: true, byteOrderMark: true);
+		if (bytes.StartsWith(uTF32Encoding.GetPreamble()))
+		{
+			return uTF32Encoding;
+		}
+		if (bytes.StartsWith(Encoding.UTF8.GetPreamble()))
+		{
+			return Encoding.UTF8;
+		}
+		if (bytes.StartsWith(Encoding.Unicode.GetPreamble()))
+		{
+			return Encoding.Unicode;
+		}
+		if (bytes.StartsWith(Encoding.BigEndianUnicode.GetPreamble()))
+		{
+			return Encoding.BigEndianUnicode;
+		}
+		return null;
+	}
 
-    private static byte[] SkipBom(byte[] bytes, Encoding encoding)
-    {
-        var preamble = encoding.GetPreamble();
-        if (preamble.Length == 0 || bytes.Length < preamble.Length)
-        {
-            return bytes;
-        }
+	private void FindNext()
+	{
+		if (!string.IsNullOrEmpty(_query.Text))
+		{
+			int num = _text.SelectionStart + _text.SelectionLength;
+			int num2 = _text.Find(_query.Text, num, RichTextBoxFinds.None);
+			if (num2 < 0 && num > 0)
+			{
+				num2 = _text.Find(_query.Text, 0, RichTextBoxFinds.None);
+			}
+			if (num2 < 0)
+			{
+				SystemSounds.Beep.Play();
+				return;
+			}
+			_text.Focus();
+			_text.ScrollToCaret();
+		}
+	}
 
-        for (var index = 0; index < preamble.Length; index++)
-        {
-            if (bytes[index] != preamble[index])
-            {
-                return bytes;
-            }
-        }
-
-        return bytes[preamble.Length..];
-    }
-
-    private static bool IsUtf8(byte[] bytes)
-    {
-        var index = 0;
-        while (index < bytes.Length)
-        {
-            var value = bytes[index];
-            if (value <= 0x7F)
-            {
-                index++;
-                continue;
-            }
-
-            int expected;
-            if ((value & 0xE0) == 0xC0)
-            {
-                expected = 1;
-            }
-            else if ((value & 0xF0) == 0xE0)
-            {
-                expected = 2;
-            }
-            else if ((value & 0xF8) == 0xF0)
-            {
-                expected = 3;
-            }
-            else
-            {
-                return false;
-            }
-
-            if (index + expected >= bytes.Length)
-            {
-                return false;
-            }
-
-            for (var offset = 1; offset <= expected; offset++)
-            {
-                if ((bytes[index + offset] & 0xC0) != 0x80)
-                {
-                    return false;
-                }
-            }
-
-            index += expected + 1;
-        }
-
-        return true;
-    }
+	private void UpdateStatus(string mode, int shown)
+	{
+		_status.Text = ((shown < _fileSize) ? $"{mode}   Показаны первые {shown:N0} из {_fileSize:N0} байт" : $"{mode}   {_fileSize:N0} байт");
+	}
 }

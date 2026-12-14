@@ -1,96 +1,117 @@
+using System;
 using System.Collections.Concurrent;
+using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace AzertyCommander;
 
 internal static class ShellIconProvider
 {
-    private const uint ShgfiIcon = 0x000000100;
-    private const uint ShgfiSmallIcon = 0x000000001;
-    private const uint ShgfiUseFileAttributes = 0x000000010;
-    private const uint FileAttributeDirectory = 0x00000010;
-    private const uint FileAttributeNormal = 0x00000080;
-    private static readonly ConcurrentDictionary<string, Image> Cache = new(StringComparer.OrdinalIgnoreCase);
+	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+	private struct ShFileInfo
+	{
+		public nint IconHandle;
 
-    public static Image GetSmallIcon(string path, bool isDirectory, bool isParent)
-    {
-        var extension = Path.GetExtension(path);
-        var useActualFileIcon = File.Exists(path) &&
-            (string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(extension, ".ico", StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(extension, ".lnk", StringComparison.OrdinalIgnoreCase));
-        var key = isParent || isDirectory
-            ? "folder"
-            : useActualFileIcon ? "file:" + path : extension;
-        if (string.IsNullOrWhiteSpace(key))
-        {
-            key = "file";
-        }
+		public int IconIndex;
 
-        return Cache.GetOrAdd(key, _ => LoadSmallIcon(path, isDirectory || isParent, useActualFileIcon));
-    }
+		public uint Attributes;
 
-    private static Image LoadSmallIcon(string path, bool isDirectory, bool useActualFileIcon)
-    {
-        var attributes = isDirectory ? FileAttributeDirectory : FileAttributeNormal;
-        var iconPath = isDirectory ? Environment.GetFolderPath(Environment.SpecialFolder.Windows) : Path.GetExtension(path);
-        if (string.IsNullOrWhiteSpace(iconPath))
-        {
-            iconPath = "file";
-        }
+		[MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+		public string DisplayName;
 
-        var flags = ShgfiIcon | ShgfiSmallIcon;
-        if (!useActualFileIcon)
-        {
-            flags |= ShgfiUseFileAttributes;
-        }
+		[MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
+		public string TypeName;
+	}
 
-        var info = new ShFileInfo();
-        var result = SHGetFileInfo(
-            useActualFileIcon ? path : iconPath,
-            attributes,
-            ref info,
-            (uint)Marshal.SizeOf<ShFileInfo>(),
-            flags);
+	private const uint ShgfiIcon = 256u;
 
-        if (result == IntPtr.Zero || info.IconHandle == IntPtr.Zero)
-        {
-            return (isDirectory ? SystemIcons.WinLogo : SystemIcons.Application).ToBitmap();
-        }
+	private const uint ShgfiSmallIcon = 1u;
 
-        try
-        {
-            using var icon = Icon.FromHandle(info.IconHandle);
-            return icon.ToBitmap();
-        }
-        finally
-        {
-            DestroyIcon(info.IconHandle);
-        }
-    }
+	private const uint ShgfiUseFileAttributes = 16u;
 
-    [DllImport("Shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr SHGetFileInfo(
-        string pszPath,
-        uint dwFileAttributes,
-        ref ShFileInfo psfi,
-        uint cbFileInfo,
-        uint uFlags);
+	private const uint FileAttributeDirectory = 16u;
 
-    [DllImport("User32.dll", SetLastError = true)]
-    private static extern bool DestroyIcon(IntPtr hIcon);
+	private const uint FileAttributeNormal = 128u;
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct ShFileInfo
-    {
-        public IntPtr IconHandle;
-        public int IconIndex;
-        public uint Attributes;
+	private static readonly ConcurrentDictionary<string, Image> Cache = new ConcurrentDictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
 
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-        public string DisplayName;
+	public static Image GetSmallIcon(string path, bool isDirectory, bool isParent)
+	{
+		string extension = Path.GetExtension(path);
+		bool useActualFileIcon = !isDirectory && !isParent && HasIndividualIcon(path) && File.Exists(path);
+		string text = ((isParent || isDirectory) ? "folder" : (useActualFileIcon ? ("file:" + path) : extension));
+		if (string.IsNullOrWhiteSpace(text))
+		{
+			text = "file";
+		}
+		return Cache.GetOrAdd(text, (string _) => LoadSmallIcon(path, isDirectory || isParent, useActualFileIcon));
+	}
 
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
-        public string TypeName;
-    }
+	public static bool HasIndividualIcon(string path)
+	{
+		string extension = Path.GetExtension(path);
+		if (!extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) && !extension.Equals(".ico", StringComparison.OrdinalIgnoreCase))
+		{
+			return extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase);
+		}
+		return true;
+	}
+
+	public static Image GetTypeIcon(string path, bool isDirectory)
+	{
+		string text = (isDirectory ? "folder" : Path.GetExtension(path));
+		if (string.IsNullOrEmpty(text))
+		{
+			text = "file";
+		}
+		return Cache.GetOrAdd(text, (string _) => LoadSmallIcon(path, isDirectory, useActualFileIcon: false));
+	}
+
+	public static Image ReadIndividualIcon(string path)
+	{
+		try
+		{
+			return LoadSmallIcon(path, isDirectory: false, useActualFileIcon: true);
+		}
+		catch (Exception ex) when (((ex is ExternalException || ex is ArgumentException) ? 1 : 0) != 0)
+		{
+			return SystemIcons.Application.ToBitmap();
+		}
+	}
+
+	private static Image LoadSmallIcon(string path, bool isDirectory, bool useActualFileIcon)
+	{
+		uint dwFileAttributes = (isDirectory ? 16u : 128u);
+		string text = (isDirectory ? Environment.GetFolderPath(Environment.SpecialFolder.Windows) : Path.GetExtension(path));
+		if (string.IsNullOrWhiteSpace(text))
+		{
+			text = "file";
+		}
+		uint num = 257u;
+		if (!useActualFileIcon)
+		{
+			num |= 0x10;
+		}
+		ShFileInfo psfi = default(ShFileInfo);
+		if (SHGetFileInfo(useActualFileIcon ? path : text, dwFileAttributes, ref psfi, (uint)Marshal.SizeOf<ShFileInfo>(), num) == IntPtr.Zero || psfi.IconHandle == IntPtr.Zero)
+		{
+			return (isDirectory ? SystemIcons.WinLogo : SystemIcons.Application).ToBitmap();
+		}
+		try
+		{
+			using Icon icon = Icon.FromHandle(psfi.IconHandle);
+			return icon.ToBitmap();
+		}
+		finally
+		{
+			DestroyIcon(psfi.IconHandle);
+		}
+	}
+
+	[DllImport("Shell32.dll", CharSet = CharSet.Unicode)]
+	private static extern nint SHGetFileInfo(string pszPath, uint dwFileAttributes, ref ShFileInfo psfi, uint cbFileInfo, uint uFlags);
+
+	[DllImport("User32.dll", SetLastError = true)]
+	private static extern bool DestroyIcon(nint hIcon);
 }

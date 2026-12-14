@@ -2,6 +2,7 @@ namespace AzertyCommander;
 
 internal sealed class AppSettings
 {
+    public string ThemePreset { get; set; } = "";
     public AppThemeSettings Theme { get; set; } = new();
     public AppWindowSettings Window { get; set; } = new();
     public AppPanelSettings LeftPanel { get; set; } = new();
